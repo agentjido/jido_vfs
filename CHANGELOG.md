@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Deprecated
+- `jido_vfs` is deprecated and in maintenance mode: no new features, only critical fixes. `Jido.VFS` continues inside [jido_realm](https://github.com/agentjido/jido_realm); see [jido_realm#62](https://github.com/agentjido/jido_realm/issues/62).
+
 ### Changed
 - Hardened the public API contract to return deterministic shapes only:
   - `:ok`

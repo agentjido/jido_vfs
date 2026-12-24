@@ -3,7 +3,7 @@ defmodule Jido.VFS.MixProject do
 
   @version "1.0.1"
   @source_url "https://github.com/agentjido/jido_vfs"
-  @description "A filesystem abstraction for Elixir with adapters for Local, S3, Git, GitHub, ETS, and InMemory storage."
+  @description "Deprecated: Jido.VFS continues in jido_realm (https://github.com/agentjido/jido_realm, see jido_realm#62); this package accepts only critical fixes. A filesystem abstraction for Elixir with Local, S3, Git, GitHub, ETS, and InMemory adapters."
 
   def project do
     [

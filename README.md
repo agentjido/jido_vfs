@@ -1,5 +1,8 @@
 # Jido.VFS
 
+> [!WARNING]
+> **Deprecated.** `jido_vfs` is in maintenance mode and receives no new features. `Jido.VFS` continues inside [jido_realm](https://github.com/agentjido/jido_realm); see [jido_realm#62](https://github.com/agentjido/jido_realm/issues/62) for the move. This repository accepts only critical fixes.
+
 [![Hex.pm](https://img.shields.io/hexpm/v/jido_vfs.svg)](https://hex.pm/packages/jido_vfs)
 [![Hex Docs](https://img.shields.io/badge/hex-docs-lightgreen.svg)](https://hexdocs.pm/jido_vfs/)
 [![CI](https://github.com/agentjido/jido_vfs/actions/workflows/ci.yml/badge.svg)](https://github.com/agentjido/jido_vfs/actions/workflows/ci.yml)
