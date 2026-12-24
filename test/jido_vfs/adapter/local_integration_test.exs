@@ -664,15 +664,20 @@ defmodule Jido.VFS.Adapter.LocalIntegrationTest do
 
   describe "concurrency" do
     test "simultaneous writes to same file", %{filesystem: fs} do
-      contents = Enum.map(1..10, fn n -> "content_#{n}" end)
+      # Different lengths expose a torn write, where one writer's bytes
+      # follow another's in the final file.
+      contents = Enum.map(1..50, fn n -> "content_#{n}_" <> String.duplicate("x", n * 1000) end)
 
       tasks =
         Enum.map(contents, fn content ->
           Task.async(fn ->
-            Jido.VFS.write(fs, "concurrent.txt", content)
+            receive do
+              :go -> Jido.VFS.write(fs, "concurrent.txt", content)
+            end
           end)
         end)
 
+      Enum.each(tasks, &send(&1.pid, :go))
       results = Task.await_many(tasks)
 
       assert Enum.all?(results, &(&1 == :ok))

@@ -96,8 +96,7 @@ defmodule Jido.VFS.Adapter.Local do
       end
 
     with :ok <- ensure_directory(config, Path.dirname(path), opts),
-         :ok <- File.write(path, contents),
-         :ok <- maybe_chmod(path, mode) do
+         :ok <- replace_file(path, contents, mode) do
       :ok
     else
       {:error, reason} when is_atom(reason) ->
@@ -377,6 +376,39 @@ defmodule Jido.VFS.Adapter.Local do
       :ok
     else
       {:error, Errors.InvalidPath.exception(invalid_path: path, reason: "infinite loop detected")}
+    end
+  end
+
+  # Write a sibling temp file and rename it over the target, so concurrent
+  # writers never interleave bytes. A replaced file keeps its permissions.
+  defp replace_file(path, contents, mode) do
+    temp = "#{path}.#{System.unique_integer([:positive])}.tmp"
+
+    mode =
+      case {mode, File.stat(path)} do
+        {:error, {:ok, %File.Stat{type: :regular, mode: existing}}} -> {:ok, Bitwise.band(existing, 0o7777)}
+        _ -> mode
+      end
+
+    with :ok <- check_writable(path),
+         :ok <- File.write(temp, contents),
+         :ok <- maybe_chmod(temp, mode),
+         :ok <- File.rename(temp, path) do
+      :ok
+    else
+      error ->
+        File.rm(temp)
+        error
+    end
+  end
+
+  # Rename would replace a read-only file, so check write access first.
+  defp check_writable(path) do
+    case File.open(path, [:append]) do
+      {:ok, file} -> File.close(file)
+      {:error, :enoent} -> :ok
+      {:error, :eisdir} -> :ok
+      {:error, _} = error -> error
     end
   end
 
