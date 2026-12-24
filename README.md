@@ -23,11 +23,11 @@ Jido.VFS is a filesystem abstraction for Elixir providing a unified interface ov
 
 ## Contract Guarantees (V1)
 
-- Public API return shape is deterministic: `:ok`, `{:ok, value}`, or `{:error, %Jido.VFS.Errors.*{}}`
+- Public API return shape is deterministic: `:ok`, `{:ok, value}`, or `{:error, %Jido.VFS.Errors.*{}}`. `capture/1` returns `{:ok, capture, token}`
 - Unsupported operations always return `%Jido.VFS.Errors.UnsupportedOperation{operation, adapter}`
 - Paths are normalized before adapter calls and traversal/absolute paths are rejected with typed errors
-- Cross-filesystem copy is memory-bounded: native copy if available, then streaming, then tempfile spooling fallback
-- Versioned adapters (`Git`, `ETS`, `InMemory`) return `%Jido.VFS.Revision{}` values from `revisions/3`
+- Cross-filesystem copy uses the strategy you choose (`:tempfile` by default) and stays memory-bounded when both adapters stream
+- Versioned adapters (`Git`, `ETS`, `InMemory`, `Sprite`) return `%Jido.VFS.Revision{}` values from `revisions/3`
 
 ## Adapters
 
@@ -75,6 +75,10 @@ end
 
 MyStorage.write("test.txt", "Hello World")
 {:ok, "Hello World"} = MyStorage.read("test.txt")
+
+# Typed errors instead of exceptions when configuration fails
+{:ok, filesystem} = Jido.VFS.safe_configure(Jido.VFS.Adapter.Local, prefix: "/home/user/storage")
+filesystem = Jido.VFS.configure!(Jido.VFS.Adapter.Local, prefix: "/home/user/storage")
 ```
 
 ## Local Adapter
@@ -86,21 +90,21 @@ filesystem = Jido.VFS.Adapter.Local.configure(prefix: "/path/to/storage")
 
 # Basic operations
 :ok = Jido.VFS.write(filesystem, "file.txt", "content")
-{:ok, content} = Jido.VFS.read(filesystem, "file.txt")
-:ok = Jido.VFS.delete(filesystem, "file.txt")
-
-# Copy and move
-:ok = Jido.VFS.copy(filesystem, "source.txt", "dest.txt")
-:ok = Jido.VFS.move(filesystem, "old.txt", "new.txt")
-
-# Directory operations
-:ok = Jido.VFS.create_directory(filesystem, "new-folder")
-{:ok, entries} = Jido.VFS.list_contents(filesystem, "folder/")
-:ok = Jido.VFS.delete_directory(filesystem, "old-folder")
+{:ok, "content"} = Jido.VFS.read(filesystem, "file.txt")
 
 # File info
 {:ok, stat} = Jido.VFS.stat(filesystem, "file.txt")
 {:ok, :exists} = Jido.VFS.file_exists(filesystem, "file.txt")
+
+# Copy, move and delete
+:ok = Jido.VFS.copy(filesystem, "file.txt", "copy.txt")
+:ok = Jido.VFS.move(filesystem, "copy.txt", "moved.txt")
+:ok = Jido.VFS.delete(filesystem, "moved.txt")
+
+# Directory paths end with a slash
+:ok = Jido.VFS.create_directory(filesystem, "folder/")
+{:ok, entries} = Jido.VFS.list_contents(filesystem, "folder/")
+:ok = Jido.VFS.delete_directory(filesystem, "folder/")
 ```
 
 ## S3 Adapter
@@ -200,8 +204,9 @@ filesystem = Jido.VFS.Adapter.Git.configure(
 )
 Jido.VFS.write(filesystem, "file.txt", "content")  # Automatically committed
 
-# View revision history
+# View revision history, newest first
 {:ok, revisions} = Jido.VFS.revisions(filesystem, "document.txt")
+revision_sha = List.last(revisions).sha
 
 # Read historical versions
 {:ok, old_content} = Jido.VFS.read_revision(filesystem, "document.txt", revision_sha)
@@ -252,17 +257,17 @@ These adapters are ideal for testing and caching:
 filesystem = Jido.VFS.Adapter.ETS.configure(name: :my_cache)
 
 # InMemory adapter - ephemeral storage
-filesystem = Jido.VFS.Adapter.InMemory.configure(name: :test_fs)
+{adapter, config} = filesystem = Jido.VFS.Adapter.InMemory.configure(name: :test_fs)
 
-# Both support versioning
-Jido.VFS.write(filesystem, "file.txt", "v1")
-:ok = Jido.VFS.commit(filesystem, "Version 1")
+# Both adapters own processes. Start them, usually in your supervision tree.
+{:ok, _pid} = Supervisor.start_link([filesystem], strategy: :one_for_one)
 
-Jido.VFS.write(filesystem, "file.txt", "v2")
-:ok = Jido.VFS.commit(filesystem, "Version 2")
+# Both record a version on each write_version/4 call. commit/2 is a no-op for them.
+{:ok, v1} = adapter.write_version(config, "file.txt", "v1", [])
+{:ok, _v2} = adapter.write_version(config, "file.txt", "v2", [])
 
 {:ok, revisions} = Jido.VFS.revisions(filesystem, "file.txt")
-{:ok, "v1"} = Jido.VFS.read_revision(filesystem, "file.txt", first_revision_id)
+{:ok, "v1"} = Jido.VFS.read_revision(filesystem, "file.txt", v1)
 ```
 
 ## Cross-Filesystem Operations
@@ -286,7 +291,12 @@ s3_fs = Jido.VFS.Adapter.S3.configure(bucket: "my-bucket")
 )
 ```
 
-`copy_between_filesystem/3` prefers native adapter copy, then stream-based copy, and finally tempfile spooling for bounded-memory fallback behavior.
+`copy_between_filesystem/3` uses one strategy, chosen with `:copy_between_strategy`.
+The default `:tempfile` spools through a local temp file. `:stream` streams chunks
+without a temp file. `:native` uses the adapter's own copy and returns
+`UnsupportedOperation` when the adapters cannot copy natively. Memory stays bounded
+when the source supports `read_stream` and the destination supports `write_stream`
+or `append`. Otherwise the whole file is read or written at once.
 
 ## Streaming
 
@@ -388,6 +398,12 @@ Tokens are opaque state preconditions, not version or commit IDs.
   {:mkdir, "empty"},
   {:write, "bin/run", "echo hello", mode: :executable}
 ])
+
+# Read a capture like a filesystem, or list every entry
+{:ok, edited, ^next_token} = Jido.VFS.capture(filesystem)
+{:ok, "echo hello"} = Jido.VFS.read(edited, "bin/run")
+{:ok, entries} = Jido.VFS.entries(edited)
+
 {:ok, _} = Jido.VFS.replace(filesystem, next_token, capture)
 ```
 

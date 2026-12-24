@@ -64,6 +64,74 @@ defmodule Jido.VFS.Adapter.InMemoryTest do
 
       assert {:ok, ^capture, ^revision} = InMemory.capture(config)
     end
+
+    test "reads a file within a byte limit or by range", %{test: test} do
+      {_, config} = filesystem = InMemory.configure(name: test)
+      start_supervised!(filesystem)
+      assert :ok = InMemory.working_file(config, :write, ["file", "hello world"])
+      assert :ok = InMemory.working_file(config, :mkdir, ["directory"])
+
+      assert {:ok, "hello world"} = InMemory.working_file(config, :read, ["file", 11])
+      assert {:error, :discovery_byte_limit} = InMemory.working_file(config, :read, ["file", 10])
+      assert {:ok, "hello"} = InMemory.working_file(config, :read, ["file", 0, 5])
+      assert {:ok, "world"} = InMemory.working_file(config, :read, ["file", 6, 100])
+      assert {:ok, ""} = InMemory.working_file(config, :read, ["file", 11, 3])
+      assert {:error, :not_found} = InMemory.working_file(config, :read, ["missing", 0, 3])
+      assert {:error, :eisdir} = InMemory.working_file(config, :read, ["directory"])
+    end
+
+    test "lists a directory within an entry limit", %{test: test} do
+      {_, config} = filesystem = InMemory.configure(name: test)
+      start_supervised!(filesystem)
+      assert :ok = InMemory.working_file(config, :write_many, [[{"dir/a", "1"}, {"dir/b", "22"}]])
+
+      assert {:ok, entries} = InMemory.working_file(config, :list, ["dir"])
+      assert entries |> Enum.map(&{&1.name, &1.size}) |> Enum.sort() == [{"a", 1}, {"b", 2}]
+      assert {:ok, [%Jido.VFS.Stat.Dir{name: "dir"}]} = InMemory.working_file(config, :list, ["."])
+      assert {:ok, [_, _]} = InMemory.working_file(config, :list, ["dir", 2])
+      assert {:error, :discovery_entry_limit} = InMemory.working_file(config, :list, ["dir", 1])
+      assert {:error, :not_directory} = InMemory.working_file(config, :list, ["dir/a"])
+      assert {:error, :not_found} = InMemory.working_file(config, :list, ["missing"])
+    end
+
+    test "accepts an upload target only for a file in an existing directory", %{test: test} do
+      {_, config} = filesystem = InMemory.configure(name: test)
+      start_supervised!(filesystem)
+      assert :ok = InMemory.working_file(config, :write, ["dir/a", "1"])
+
+      assert :ok = InMemory.working_file(config, :upload_target, ["dir/new"])
+      assert :ok = InMemory.working_file(config, :upload_target, ["dir/a"])
+      assert {:error, :eisdir} = InMemory.working_file(config, :upload_target, ["dir"])
+      assert {:error, :not_found} = InMemory.working_file(config, :upload_target, ["missing/new"])
+    end
+
+    test "deletes files and empty directories only", %{test: test} do
+      {_, config} = filesystem = InMemory.configure(name: test)
+      start_supervised!(filesystem)
+      assert :ok = InMemory.working_file(config, :write, ["dir/a", "1"])
+      assert :ok = InMemory.working_file(config, :mkdir, ["dir"])
+
+      assert {:error, :directory_not_empty} = InMemory.working_file(config, :delete, ["dir"])
+      assert :ok = InMemory.working_file(config, :delete, ["dir/a"])
+      assert {:error, :not_found} = InMemory.working_file(config, :read, ["dir/a"])
+      assert :ok = InMemory.working_file(config, :delete, ["dir"])
+      assert {:error, :not_found} = InMemory.working_file(config, :list, ["dir"])
+      assert {:error, :not_found} = InMemory.working_file(config, :delete, ["dir"])
+    end
+
+    test "moves an entry without replacing an existing one", %{test: test} do
+      {_, config} = filesystem = InMemory.configure(name: test)
+      start_supervised!(filesystem)
+      assert :ok = InMemory.working_file(config, :write_many, [[{"dir/a", "1"}, {"dir/b", "2"}]])
+
+      assert {:error, :already_exists} = InMemory.working_file(config, :move, ["dir/a", "dir/b"])
+      assert {:error, :not_found} = InMemory.working_file(config, :move, ["dir/a", "missing/a"])
+      assert {:error, :not_found} = InMemory.working_file(config, :move, ["dir/c", "dir/d"])
+      assert :ok = InMemory.working_file(config, :move, ["dir/a", "dir/c"])
+      assert {:ok, "1"} = InMemory.working_file(config, :read, ["dir/c"])
+      assert {:ok, "2"} = InMemory.working_file(config, :read, ["dir/b"])
+      assert {:error, :not_found} = InMemory.working_file(config, :read, ["dir/a"])
+    end
   end
 
   describe "read" do

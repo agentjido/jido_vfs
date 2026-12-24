@@ -22,6 +22,17 @@ defmodule Jido.VFS.AtomicCaptureTest do
     assert capture.entries["bin/run"].metadata.mode == :executable
   end
 
+  test "reading a capture normalizes paths like reading the filesystem", %{fs: fs} do
+    :ok = VFS.write(fs, "dir/a.txt", "A")
+    {:ok, capture, _} = VFS.capture(fs)
+
+    assert {:ok, "A"} = VFS.read(capture, "./dir/a.txt")
+    assert {:ok, "A"} = VFS.read(capture, "dir/../dir/a.txt")
+    assert {:error, %VFS.Errors.PathTraversal{}} = VFS.read(capture, "../a.txt")
+    assert {:error, %VFS.Errors.AbsolutePath{}} = VFS.read(capture, "/dir/a.txt")
+    assert {:error, %VFS.Errors.FileNotFound{}} = VFS.read(capture, "dir")
+  end
+
   test "invalid edits and stale tokens leave every file unchanged", %{fs: fs} do
     :ok = VFS.write(fs, "a", "0")
     {:ok, before, token} = VFS.capture(fs)

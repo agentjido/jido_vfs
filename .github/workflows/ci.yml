@@ -24,3 +24,31 @@ jobs:
       credo_command: mix credo --strict
       docs_command: mix docs -f html -f markdown
       test_command: mix test
+
+  plumbline:
+    name: Plumbline
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1
+        with:
+          otp-version: "29"
+          elixir-version: "1.20"
+      - uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: |
+            deps
+            _build
+            priv/plts
+          key: plumbline-${{ runner.os }}-otp29-elixir1.20-${{ hashFiles('mix.lock') }}
+      # The Git adapter suites run only with a configured Git identity.
+      - run: |
+          git config --global user.name "Jido VFS CI"
+          git config --global user.email "ci@jido.vfs.local"
+      - run: mix deps.get --check-locked
+      - run: mix compile --warnings-as-errors
+      # Assess the committed standard offline. LLM reviews stay local and are never run here.
+      - run: mix plumbline

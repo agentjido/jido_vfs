@@ -59,6 +59,11 @@ defmodule Jido.VFS.MixProject do
   defp elixirc_paths(:test), do: ["lib", "test/support"]
   defp elixirc_paths(_), do: ["lib"]
 
+  # Plumbline requires Elixir 1.20. Keep it in the lock on older versions.
+  defp plumbline_envs do
+    if Version.match?(System.version(), "~> 1.20"), do: [:dev, :test], else: []
+  end
+
   defp deps do
     [
       # Runtime dependencies
@@ -82,6 +87,7 @@ defmodule Jido.VFS.MixProject do
       {:minio_server, "~> 0.4.0", only: [:dev, :test]},
       {:mix_test_watch, "~> 1.0", only: [:dev, :test], runtime: false},
       {:stream_data, "~> 1.0", only: [:dev, :test]},
+      {:plumbline, "1.0.0-rc.1", only: plumbline_envs(), runtime: false},
 
       # Code generation
       {:igniter, "~> 0.7", optional: true}
@@ -139,7 +145,20 @@ defmodule Jido.VFS.MixProject do
         "docs/adapter-onboarding-checklist.md"
       ],
       groups_for_modules: [
+        Core: [
+          Jido.VFS,
+          Jido.VFS.Application,
+          Jido.VFS.Capture,
+          Jido.VFS.Filesystem,
+          Jido.VFS.Registry,
+          Jido.VFS.RelativePath,
+          Jido.VFS.Revision
+        ],
+        Visibility: [
+          ~r/^Jido\.VFS\.Visibility/
+        ],
         Adapters: [
+          Jido.VFS.Adapter,
           ~r/^Jido\.VFS\.Adapter\./
         ],
         Stat: [
@@ -147,6 +166,9 @@ defmodule Jido.VFS.MixProject do
         ],
         Errors: [
           ~r/^Jido\.VFS\.Errors/
+        ],
+        "Mix Tasks": [
+          ~r/^Mix\.Tasks\.JidoVfs/
         ]
       ]
     ]

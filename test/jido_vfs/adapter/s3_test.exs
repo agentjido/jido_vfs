@@ -3,11 +3,6 @@ defmodule Jido.VFS.Adapter.S3Test do
   import Jido.VFS.AdapterTest
 
   @moduletag :s3
-  @minio_available Application.compile_env(:jido_vfs, :minio_available, false)
-
-  if not @minio_available do
-    @moduletag skip: "Minio not available"
-  end
 
   setup_all do
     {:ok, raw_config: JidoVfsTest.Minio.config()}
