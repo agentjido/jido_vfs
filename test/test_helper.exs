@@ -4,7 +4,7 @@ System.put_env("GIT_CONFIG_KEY_#{git_config_index}", "commit.gpgsign")
 System.put_env("GIT_CONFIG_VALUE_#{git_config_index}", "false")
 System.put_env("GIT_CONFIG_COUNT", Integer.to_string(git_config_index + 1))
 
-# Only start Minio if the binaries are available
+# Prefer Minio. Without its binary, S3 tests use an in-process fake S3.
 minio_available? =
   try do
     # Capture stdio to suppress minio's JSON output
@@ -26,17 +26,21 @@ git_available? =
     _ -> false
   end
 
+unless minio_available? do
+  :ok = JidoVfsTest.FakeS3.start()
+  Application.put_env(:jido_vfs, :test_minio_config, JidoVfsTest.FakeS3.config())
+  {:ok, _} = JidoVfsTest.Minio.initialize_bucket("default")
+end
+
 # Expose probe results to test modules for deterministic compile-time tagging.
-Application.put_env(:jido_vfs, :minio_available, minio_available?)
 Application.put_env(:jido_vfs, :git_available, git_available?)
 
 # Build exclusion list
 excludes = [:integration]
-excludes = if minio_available?, do: excludes, else: [:s3 | excludes]
 excludes = if git_available?, do: excludes, else: [:git | excludes]
 
 unless minio_available? do
-  IO.puts("\n⚠️  Minio not available - S3 tests will be skipped")
+  IO.puts("\n⚠️  Minio not available - S3 tests will use the in-process fake S3")
 end
 
 unless git_available? do
