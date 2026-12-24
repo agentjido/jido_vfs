@@ -24,10 +24,33 @@ defmodule JidoVFSTest do
     def commit(_config, _message, _opts), do: :ok
   end
 
+  defmodule RevisionMapAdapter do
+    def versioning_module, do: RevisionMapAdapter.Versioning
+  end
+
+  defmodule RevisionMapAdapter.Versioning do
+    def revisions(_config, "maps", _opts),
+      do: {:ok, [%{revision: "abc", timestamp: 86_400}, %{sha: "def", message: "m", author_name: "A"}]}
+
+    def revisions(_config, "bad_timestamp", _opts), do: {:ok, [%{sha: "x", timestamp: 10 ** 20}]}
+  end
+
   defmodule UnsupportedMetadataAdapter do
     def configure(_opts), do: {__MODULE__, %{}}
     def unsupported_operations, do: [:copy_between]
     def copy(_source_config, _source, _destination_config, _destination, _opts), do: :ok
+  end
+
+  defmodule AppendOnlyAdapter do
+    def unsupported_operations, do: [:write_stream]
+
+    def write(%{agent: agent}, path, contents, _opts),
+      do: Agent.update(agent, &Map.put(&1, path, IO.iodata_to_binary(contents)))
+
+    def append(%{agent: agent}, path, contents, _opts),
+      do: Agent.update(agent, &Map.update(&1, path, IO.iodata_to_binary(contents), fn old -> old <> contents end))
+
+    def read(%{agent: agent}, path), do: Agent.get(agent, &Map.fetch(&1, path))
   end
 
   defmodule CopyOptionCheckingAdapter do
@@ -91,6 +114,23 @@ defmodule JidoVFSTest do
     test "uses adapter unsupported_operations callback in supports?/2" do
       filesystem = {UnsupportedMetadataAdapter, %{}}
       refute Jido.VFS.supports?(filesystem, :copy_between)
+    end
+
+    test "supports?/2 returns false for an operation it does not know" do
+      refute Jido.VFS.supports?({UnsupportedMetadataAdapter, %{}}, :rename)
+    end
+
+    test "revisions/3 converts adapter revision maps into Revision structs" do
+      assert {:ok, [first, second]} = Jido.VFS.revisions({RevisionMapAdapter, %{}}, "maps")
+
+      assert %Jido.VFS.Revision{sha: "abc", author_name: "Unknown", message: ""} = first
+      assert first.timestamp == ~U[1970-01-02 00:00:00Z]
+      assert %Jido.VFS.Revision{sha: "def", author_name: "A", message: "m"} = second
+    end
+
+    test "revisions/3 returns a typed error for an invalid revision timestamp" do
+      assert {:error, %Jido.VFS.Errors.Unknown.Unknown{}} =
+               Jido.VFS.revisions({RevisionMapAdapter, %{}}, "bad_timestamp")
     end
 
     test "uses adapter versioning_module callback for commit operations" do
@@ -170,15 +210,9 @@ defmodule JidoVFSTest do
       # Create a file first
       :ok = Jido.VFS.write(filesystem, "not_a_dir.txt", "content")
 
-      # Try to create a directory with same name as file - this should trigger :enotdir
-      # Note: This test might be adapter-specific and may not trigger convert_path_error
-      case Jido.VFS.create_directory(filesystem, "not_a_dir.txt/subdir") do
-        {:error, %Jido.VFS.Errors.NotDirectory{}} -> :ok
-        # Different adapters may handle this differently
-        {:error, _other} -> :ok
-        # Some adapters might not check this
-        :ok -> :ok
-      end
+      # A directory path without a trailing slash is rejected before the adapter call.
+      assert {:error, %Jido.VFS.Errors.NotDirectory{not_dir_path: "not_a_dir.txt/subdir"}} =
+               Jido.VFS.create_directory(filesystem, "not_a_dir.txt/subdir")
     end
   end
 
@@ -214,7 +248,7 @@ defmodule JidoVFSTest do
       :ok = Jido.VFS.write(filesystem, "test.txt", "Hello World")
       :ok = Jido.VFS.delete(filesystem, "test.txt")
 
-      assert {:error, _} = Jido.VFS.read(filesystem, "test.txt")
+      assert {:error, %Jido.VFS.Errors.FileNotFound{}} = Jido.VFS.read(filesystem, "test.txt")
     end
 
     test "user can move files", %{tmp_dir: prefix} do
@@ -223,7 +257,7 @@ defmodule JidoVFSTest do
       :ok = Jido.VFS.write(filesystem, "test.txt", "Hello World")
       :ok = Jido.VFS.move(filesystem, "test.txt", "not-test.txt")
 
-      assert {:error, _} = Jido.VFS.read(filesystem, "test.txt")
+      assert {:error, %Jido.VFS.Errors.FileNotFound{}} = Jido.VFS.read(filesystem, "test.txt")
       assert {:ok, "Hello World"} = Jido.VFS.read(filesystem, "not-test.txt")
     end
 
@@ -299,7 +333,7 @@ defmodule JidoVFSTest do
       :ok = Local.DeleteTest.write("test.txt", "Hello World")
       :ok = Local.DeleteTest.delete("test.txt")
 
-      assert {:error, _} = Local.DeleteTest.read("test.txt")
+      assert {:error, %Jido.VFS.Errors.FileNotFound{}} = Local.DeleteTest.read("test.txt")
     end
 
     test "user can move files", %{tmp_dir: prefix} do
@@ -312,7 +346,7 @@ defmodule JidoVFSTest do
       :ok = Local.MoveTest.write("test.txt", "Hello World")
       :ok = Local.MoveTest.move("test.txt", "not-test.txt")
 
-      assert {:error, _} = Local.MoveTest.read("test.txt")
+      assert {:error, %Jido.VFS.Errors.FileNotFound{}} = Local.MoveTest.read("test.txt")
       assert {:ok, "Hello World"} = Local.MoveTest.read("not-test.txt")
     end
 
@@ -448,7 +482,7 @@ defmodule JidoVFSTest do
       :ok = Jido.VFS.write(filesystem, "test.txt", "Hello World")
       :ok = Jido.VFS.delete(filesystem, "test.txt")
 
-      assert {:error, _} = Jido.VFS.read(filesystem, "test.txt")
+      assert {:error, %Jido.VFS.Errors.FileNotFound{}} = Jido.VFS.read(filesystem, "test.txt")
     end
 
     test "user can move files" do
@@ -459,7 +493,7 @@ defmodule JidoVFSTest do
       :ok = Jido.VFS.write(filesystem, "test.txt", "Hello World")
       :ok = Jido.VFS.move(filesystem, "test.txt", "not-test.txt")
 
-      assert {:error, _} = Jido.VFS.read(filesystem, "test.txt")
+      assert {:error, %Jido.VFS.Errors.FileNotFound{}} = Jido.VFS.read(filesystem, "test.txt")
       assert {:ok, "Hello World"} = Jido.VFS.read(filesystem, "not-test.txt")
     end
 
@@ -541,7 +575,7 @@ defmodule JidoVFSTest do
       :ok = InMemory.DeleteTest.write("test.txt", "Hello World")
       :ok = InMemory.DeleteTest.delete("test.txt")
 
-      assert {:error, _} = InMemory.DeleteTest.read("test.txt")
+      assert {:error, %Jido.VFS.Errors.FileNotFound{}} = InMemory.DeleteTest.read("test.txt")
     end
 
     test "user can move files" do
@@ -555,7 +589,7 @@ defmodule JidoVFSTest do
       :ok = InMemory.MoveTest.write("test.txt", "Hello World")
       :ok = InMemory.MoveTest.move("test.txt", "not-test.txt")
 
-      assert {:error, _} = InMemory.MoveTest.read("test.txt")
+      assert {:error, %Jido.VFS.Errors.FileNotFound{}} = InMemory.MoveTest.read("test.txt")
       assert {:ok, "Hello World"} = InMemory.MoveTest.read("not-test.txt")
     end
 
@@ -692,7 +726,7 @@ defmodule JidoVFSTest do
                  {filesystem_b, "test.txt"}
                )
 
-      assert {:ok, :exists} = Jido.VFS.file_exists(filesystem_b, "test.txt")
+      assert {:ok, "Hello World"} = Jido.VFS.read(filesystem_b, "test.txt")
     end
 
     test "direct copy - same adapter rejects traversal in source path", %{prefixes: [prefix_a, prefix_b]} do
@@ -726,7 +760,7 @@ defmodule JidoVFSTest do
                  {filesystem_b, "test.txt"}
                )
 
-      assert {:ok, :exists} = Jido.VFS.file_exists(filesystem_b, "test.txt")
+      assert {:ok, "Hello World"} = Jido.VFS.read(filesystem_b, "test.txt")
     end
 
     test "different adapter", %{prefixes: [prefix_a | _]} do
@@ -743,7 +777,7 @@ defmodule JidoVFSTest do
                  {filesystem_b, "test.txt"}
                )
 
-      assert {:ok, :exists} = Jido.VFS.file_exists(filesystem_b, "test.txt")
+      assert {:ok, "Hello World"} = Jido.VFS.read(filesystem_b, "test.txt")
     end
   end
 
@@ -868,30 +902,25 @@ defmodule JidoVFSTest do
     end
   end
 
-  describe "chunk function" do
-    test "chunks empty string" do
-      assert Jido.VFS.chunk("", 5) == []
-    end
-
-    test "chunks string smaller than size" do
-      assert Jido.VFS.chunk("Hi", 5) == ["Hi"]
-    end
-
-    test "chunks string equal to size" do
-      assert Jido.VFS.chunk("Hello", 5) == ["Hello"]
-    end
-
-    test "chunks string larger than size" do
-      assert Jido.VFS.chunk("Hello World", 5) == ["Hello", " Worl", "d"]
-    end
-
-    test "chunks with size 1" do
-      assert Jido.VFS.chunk("ABC", 1) == ["A", "B", "C"]
-    end
-  end
-
   describe "copy_between_filesystem edge cases" do
     @describetag :tmp_dir
+
+    for strategy <- [:stream, :tempfile] do
+      test "#{strategy} copy replaces existing content on an append-only destination", %{tmp_dir: prefix} do
+        source = Jido.VFS.Adapter.Local.configure(prefix: prefix)
+        destination = {AppendOnlyAdapter, %{agent: start_supervised!({Agent, fn -> %{} end})}}
+        :ok = Jido.VFS.write(source, "new.txt", "new content")
+        :ok = Jido.VFS.write(destination, "copy.txt", "old content that is longer")
+
+        assert :ok =
+                 Jido.VFS.copy_between_filesystem({source, "new.txt"}, {destination, "copy.txt"},
+                   copy_between_strategy: unquote(strategy),
+                   chunk_size: 4
+                 )
+
+        assert {:ok, "new content"} = Jido.VFS.read(destination, "copy.txt")
+      end
+    end
 
     test "copy_via_local_memory with read stream only", %{tmp_dir: prefix} do
       filesystem_a = Jido.VFS.Adapter.Local.configure(prefix: prefix)

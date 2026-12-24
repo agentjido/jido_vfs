@@ -144,6 +144,7 @@ defmodule Jido.VFS do
         :revisions -> supports_versioning_operation?(adapter, :revisions, 3)
         :read_revision -> supports_versioning_operation?(adapter, :read_revision, 4)
         :rollback -> supports_versioning_operation?(adapter, :rollback, 3)
+        _ -> false
       end
     end
   end
@@ -235,8 +236,8 @@ defmodule Jido.VFS do
 
   The following stream options apply to all adapters:
 
-    * `:chunk_size` - When reading, the amount to read,
-      usually expressed as a number of bytes.
+    * `:chunk_size` - Passed to the adapter. Local uses it as the unit of
+      the returned `File.Stream`. S3 always uploads parts of at least 5 MB.
 
   ## Examples
 
@@ -295,9 +296,13 @@ defmodule Jido.VFS do
   def read(filesystem, path, opts \\ [])
 
   def read(%Jido.VFS.Capture{entries: entries}, path, _opts) do
-    case Map.get(entries, path) do
-      %{type: :file, content: content} -> {:ok, content}
-      _ -> {:error, Errors.FileNotFound.exception(file_path: path)}
+    with {:ok, normalized_path} <- Jido.VFS.RelativePath.normalize(path) do
+      case Map.get(entries, normalized_path) do
+        %{type: :file, content: content} -> {:ok, content}
+        _ -> {:error, Errors.FileNotFound.exception(file_path: path)}
+      end
+    else
+      {:error, reason} -> {:error, convert_path_error(reason, path)}
     end
   end
 
@@ -454,14 +459,16 @@ defmodule Jido.VFS do
   end
 
   @doc """
-  Copy a file from source to destination on a filesystem
+  Check whether a file exists on a filesystem
+
+  Returns `{:ok, :exists}` or `{:ok, :missing}`.
 
   ## Examples
 
   ### Direct filesystem
 
       filesystem = Jido.VFS.Adapter.Local.configure(prefix: "/home/user/storage")
-      :ok = Jido.VFS.copy(filesystem, "test.txt", "other-test.txt")
+      {:ok, :exists} = Jido.VFS.file_exists(filesystem, "test.txt")
 
   ### Module-based filesystem
 
@@ -471,7 +478,7 @@ defmodule Jido.VFS do
           prefix: "/home/user/storage"
       end
 
-      :ok = LocalFileSystem.copy("test.txt", "other-test.txt")
+      {:ok, :missing} = LocalFileSystem.file_exists("missing.txt")
 
   """
   @spec file_exists(filesystem, Path.t(), keyword()) :: {:ok, :exists | :missing} | {:error, term}
@@ -608,6 +615,11 @@ defmodule Jido.VFS do
     normalize_adapter_call(fn -> adapter.clear(config) end)
   end
 
+  @doc """
+  Set the visibility of a file or directory to `:public` or `:private`.
+
+      :ok = Jido.VFS.set_visibility(filesystem, "test.txt", :public)
+  """
   @spec set_visibility(filesystem, Path.t(), Jido.VFS.Visibility.t()) :: :ok | {:error, term}
   def set_visibility({adapter, config}, path, visibility) do
     with {:ok, normalized_path} <- Jido.VFS.RelativePath.normalize(path) do
@@ -617,6 +629,11 @@ defmodule Jido.VFS do
     end
   end
 
+  @doc """
+  Return the visibility of a file or directory.
+
+      {:ok, :public} = Jido.VFS.visibility(filesystem, "test.txt")
+  """
   @spec visibility(filesystem, Path.t()) :: {:ok, Jido.VFS.Visibility.t()} | {:error, term}
   def visibility({adapter, config}, path) do
     with {:ok, normalized_path} <- Jido.VFS.RelativePath.normalize(path) do
@@ -992,8 +1009,7 @@ defmodule Jido.VFS do
              destination_path,
              chunks,
              stream_opts,
-             adapter_opts,
-             chunk_size
+             adapter_opts
            ) do
       :ok
     end
@@ -1018,8 +1034,7 @@ defmodule Jido.VFS do
          destination_path,
          chunks,
          stream_opts,
-         adapter_opts,
-         _chunk_size
+         adapter_opts
        ) do
     cond do
       supports?(destination_filesystem, :write_stream) ->
@@ -1408,7 +1423,7 @@ defmodule Jido.VFS do
   Commit changes to a version-controlled filesystem.
 
   Uses the polymorphic versioning interface to support any adapter that implements
-  versioning functionality (Git, ETS, InMemory).
+  versioning functionality (Git, ETS, InMemory, Sprite).
 
   ## Examples
 
@@ -1462,8 +1477,9 @@ defmodule Jido.VFS do
     with versioning_module when not is_nil(versioning_module) <- get_versioning_module(adapter),
          true <- supports?({adapter, config}, :revisions),
          {:ok, normalized_path} <- Jido.VFS.RelativePath.normalize(path) do
-      normalize_adapter_call(fn -> versioning_module.revisions(config, normalized_path, opts) end)
-      |> normalize_revision_result()
+      normalize_adapter_call(fn ->
+        config |> versioning_module.revisions(normalized_path, opts) |> normalize_revision_result()
+      end)
     else
       {:error, reason} -> {:error, convert_path_error(reason, path)}
       _ -> unsupported(adapter, :revisions)

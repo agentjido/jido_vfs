@@ -25,24 +25,25 @@ end
 # Read
 {:ok, content} = Jido.VFS.read(filesystem, "test.txt")
 
-# Delete
-:ok = Jido.VFS.delete(filesystem, "test.txt")
-
-# Copy
-:ok = Jido.VFS.copy(filesystem, "source.txt", "dest.txt")
-
-# Move
-:ok = Jido.VFS.move(filesystem, "old.txt", "new.txt")
-
 # Check existence
 {:ok, :exists} = Jido.VFS.file_exists(filesystem, "test.txt")
 {:ok, :missing} = Jido.VFS.file_exists(filesystem, "nonexistent.txt")
 
-# List contents
-{:ok, entries} = Jido.VFS.list_contents(filesystem, "subdir/")
-
 # Get file info
 {:ok, stat} = Jido.VFS.stat(filesystem, "test.txt")
+
+# Copy
+:ok = Jido.VFS.copy(filesystem, "test.txt", "copy.txt")
+
+# Move
+:ok = Jido.VFS.move(filesystem, "copy.txt", "moved.txt")
+
+# Delete
+:ok = Jido.VFS.delete(filesystem, "moved.txt")
+
+# List contents (directory paths end with a slash)
+:ok = Jido.VFS.create_directory(filesystem, "subdir/")
+{:ok, entries} = Jido.VFS.list_contents(filesystem, "subdir/")
 ```
 
 ## Adapters
@@ -213,9 +214,11 @@ end
 ## Testing
 
 ```elixir
-# Use InMemory adapter for tests
-setup do
-  filesystem = Jido.VFS.Adapter.InMemory.configure(name: :test_fs)
+# Use InMemory adapter for tests. Start it under the test supervisor,
+# with a unique name so async tests do not share storage.
+setup %{test: test} do
+  filesystem = Jido.VFS.Adapter.InMemory.configure(name: test)
+  start_supervised!(filesystem)
   {:ok, filesystem: filesystem}
 end
 
