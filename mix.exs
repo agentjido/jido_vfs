@@ -11,8 +11,6 @@ defmodule Jido.VFS.MixProject do
       version: @version,
       elixir: "~> 1.18",
       elixirc_paths: elixirc_paths(Mix.env()),
-      test_load_filters: [&test_file?/1],
-      test_ignore_filters: [&(not test_file?(&1))],
       start_permanent: Mix.env() == :prod,
       deps: deps(),
       aliases: aliases(),
@@ -62,12 +60,9 @@ defmodule Jido.VFS.MixProject do
   defp elixirc_paths(_), do: ["lib"]
 
   # Plumbline requires Elixir 1.20. Keep it in the lock on older versions.
-  defp plumbline_envs, do: if(plumbline?(), do: [:dev, :test], else: [])
-  defp plumbline?, do: Version.match?(System.version(), "~> 1.20")
-
-  # The public API contracts use Plumbline, so older Elixir versions skip them.
-  defp test_file?("test/jido_vfs/public_api_test.exs"), do: plumbline?()
-  defp test_file?(path), do: String.ends_with?(path, "_test.exs")
+  defp plumbline_envs do
+    if Version.match?(System.version(), "~> 1.20"), do: [:dev, :test], else: []
+  end
 
   defp deps do
     [
