@@ -82,6 +82,11 @@ defmodule Jido.VFS.MixProject do
       {:minio_server, "~> 0.4.0", only: [:dev, :test]},
       {:mix_test_watch, "~> 1.0", only: [:dev, :test], runtime: false},
       {:stream_data, "~> 1.0", only: [:dev, :test]},
+      {:plumbline,
+       github: "agentjido/plumbline",
+       ref: "1f12b3a59e43c29cfda5f22da1f1794929d54a8b",
+       only: [:dev, :test],
+       runtime: false},
 
       # Code generation
       {:igniter, "~> 0.7", optional: true}
@@ -139,7 +144,20 @@ defmodule Jido.VFS.MixProject do
         "docs/adapter-onboarding-checklist.md"
       ],
       groups_for_modules: [
+        Core: [
+          Jido.VFS,
+          Jido.VFS.Application,
+          Jido.VFS.Capture,
+          Jido.VFS.Filesystem,
+          Jido.VFS.Registry,
+          Jido.VFS.RelativePath,
+          Jido.VFS.Revision
+        ],
+        Visibility: [
+          ~r/^Jido\.VFS\.Visibility/
+        ],
         Adapters: [
+          Jido.VFS.Adapter,
           ~r/^Jido\.VFS\.Adapter\./
         ],
         Stat: [
@@ -147,6 +165,9 @@ defmodule Jido.VFS.MixProject do
         ],
         Errors: [
           ~r/^Jido\.VFS\.Errors/
+        ],
+        "Mix Tasks": [
+          ~r/^Mix\.Tasks\.JidoVfs/
         ]
       ]
     ]

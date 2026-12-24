@@ -1,3 +1,9 @@
+# Keep test repositories independent of host commit-signing settings.
+git_config_index = String.to_integer(System.get_env("GIT_CONFIG_COUNT", "0"))
+System.put_env("GIT_CONFIG_KEY_#{git_config_index}", "commit.gpgsign")
+System.put_env("GIT_CONFIG_VALUE_#{git_config_index}", "false")
+System.put_env("GIT_CONFIG_COUNT", Integer.to_string(git_config_index + 1))
+
 # Only start Minio if the binaries are available
 minio_available? =
   try do
