@@ -11,6 +11,8 @@ defmodule Jido.VFS.MixProject do
       version: @version,
       elixir: "~> 1.18",
       elixirc_paths: elixirc_paths(Mix.env()),
+      test_load_filters: [&test_file?/1],
+      test_ignore_filters: [&(not test_file?(&1))],
       start_permanent: Mix.env() == :prod,
       deps: deps(),
       aliases: aliases(),
@@ -59,6 +61,14 @@ defmodule Jido.VFS.MixProject do
   defp elixirc_paths(:test), do: ["lib", "test/support"]
   defp elixirc_paths(_), do: ["lib"]
 
+  # Plumbline requires Elixir 1.20. Keep it in the lock on older versions.
+  defp plumbline_envs, do: if(plumbline?(), do: [:dev, :test], else: [])
+  defp plumbline?, do: Version.match?(System.version(), "~> 1.20")
+
+  # The public API contracts use Plumbline, so older Elixir versions skip them.
+  defp test_file?("test/jido_vfs/public_api_test.exs"), do: plumbline?()
+  defp test_file?(path), do: String.ends_with?(path, "_test.exs")
+
   defp deps do
     [
       # Runtime dependencies
@@ -82,11 +92,7 @@ defmodule Jido.VFS.MixProject do
       {:minio_server, "~> 0.4.0", only: [:dev, :test]},
       {:mix_test_watch, "~> 1.0", only: [:dev, :test], runtime: false},
       {:stream_data, "~> 1.0", only: [:dev, :test]},
-      {:plumbline,
-       github: "agentjido/plumbline",
-       ref: "1f12b3a59e43c29cfda5f22da1f1794929d54a8b",
-       only: [:dev, :test],
-       runtime: false},
+      {:plumbline, "1.0.0-rc.1", only: plumbline_envs(), runtime: false},
 
       # Code generation
       {:igniter, "~> 0.7", optional: true}
