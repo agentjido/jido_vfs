@@ -243,6 +243,15 @@ defmodule Jido.VFS.PublicAPITest do
           }
   end
 
+  public_api Jido.VFS.Adapter.Git.WriteStream do
+    @struct path: :required, root: :required, stream: :required
+    @type t() :: %Jido.VFS.Adapter.Git.WriteStream{
+            path: Path.t(),
+            root: Path.t(),
+            stream: Collectable.t()
+          }
+  end
+
   public_api Jido.VFS.Adapter.GitHub do
     @function configure: 1
     @struct client: :optional,

@@ -3,7 +3,9 @@ defmodule Jido.VFS.Adapter.GitTest do
 
   @moduletag :git
 
+  alias Jido.VFS
   alias Jido.VFS.Adapter.Git
+  alias Jido.VFS.Errors.InvalidPath
   alias Jido.VFS.Revision
 
   @tmp_dir "tmp/git_test"
@@ -92,6 +94,131 @@ defmodule Jido.VFS.Adapter.GitTest do
 
       assert config.author_name == "Jane Doe"
       assert config.author_email == "jane@example.com"
+    end
+  end
+
+  describe "worktree boundaries" do
+    setup %{test_repo: repo} do
+      %{fs: Git.configure(path: repo)}
+    end
+
+    test "only worktree names are available", %{fs: fs, test_repo: repo} do
+      assert :ok = VFS.write(fs, ".gitignore", "*.log\n")
+
+      for path <- [".git/note", "dir/../.Git/note", "dir/.git/note", ".git\\note", ".git./note"] do
+        assert {:error, %InvalidPath{}} = VFS.write(fs, path, "data")
+      end
+
+      assert {:error, %VFS.Errors.AbsolutePath{}} = VFS.write(fs, "/.git/note", "data")
+      assert {:error, %VFS.Errors.PathTraversal{}} = VFS.write(fs, "../note", "data")
+      assert {:error, %InvalidPath{}} = VFS.read(fs, ".git/HEAD")
+      assert {:ok, entries} = VFS.list_contents(fs, ".")
+      assert Enum.sort(Enum.map(entries, & &1.name)) == [".gitignore", ".gitkeep"]
+      refute File.exists?(Path.join(repo, ".git/note"))
+    end
+
+    test "checks both endpoints and directory operations", %{fs: fs} do
+      :ok = VFS.write(fs, "source", "data")
+      assert {:error, %InvalidPath{}} = VFS.copy(fs, "source", ".git/item")
+      assert {:error, %InvalidPath{}} = VFS.copy(fs, ".git/HEAD", "item")
+      assert {:error, %InvalidPath{}} = VFS.move(fs, "source", ".git/item")
+      assert {:error, %InvalidPath{}} = VFS.move(fs, ".git/item", "item")
+      assert {:error, %InvalidPath{}} = VFS.create_directory(fs, ".git/items/")
+      assert {:error, %InvalidPath{}} = VFS.delete_directory(fs, "dir/../", recursive: true)
+      assert {:error, %InvalidPath{}} = VFS.delete(fs, ".git/item")
+      assert {:error, %InvalidPath{}} = VFS.set_visibility(fs, ".git/HEAD", :private)
+      assert {:ok, "data"} = VFS.read(fs, "source")
+    end
+
+    test "requires relative paths at the adapter boundary", %{fs: {Git, config}} do
+      for path <- ["/note", "../note", "dir/../note", "C:\\note"] do
+        assert {:error, %InvalidPath{}} = Git.write(config, path, "data", [])
+      end
+    end
+
+    test "uses only unlinked entries", %{fs: fs, test_repo: repo} do
+      File.ln_s!(".git", Path.join(repo, "linked"))
+      File.ln_s!("missing", Path.join(repo, "dangling"))
+      File.ln!(Path.join(repo, ".git/HEAD"), Path.join(repo, "second"))
+      assert {:error, %InvalidPath{}} = VFS.write(fs, "linked/new/note", "data")
+      assert {:error, %InvalidPath{}} = VFS.write_stream(fs, "dangling")
+      assert {:error, %InvalidPath{}} = VFS.write_stream(fs, "second")
+      assert {:error, %InvalidPath{}} = VFS.copy(fs, ".gitkeep", "second")
+      refute File.exists?(Path.join(repo, ".git/new"))
+    end
+
+    test "checks streams again when opened", %{fs: fs, test_repo: repo} do
+      :ok = VFS.write(fs, "folder/note", "data")
+      {:ok, reader} = VFS.read_stream(fs, "folder/note")
+      {:ok, writer} = VFS.write_stream(fs, "folder/note")
+      File.rename!(Path.join(repo, "folder"), Path.join(repo, "other"))
+      File.ln_s!("other", Path.join(repo, "folder"))
+      assert_raise InvalidPath, fn -> Enum.into(["new"], writer) end
+      assert_raise InvalidPath, fn -> Enum.to_list(reader) end
+      assert {:ok, "data"} = VFS.read(fs, "other/note")
+    end
+
+    test "requires a standalone repository throughout its lifetime", %{fs: fs, test_repo: repo} do
+      directory = Path.join(repo, ".git")
+      File.rename!(directory, Path.join(repo, "admin"))
+      File.write!(directory, "gitdir: admin\n")
+      assert {:error, _} = VFS.safe_configure(Git, path: repo)
+      assert {:error, _} = VFS.write(fs, "admin/note", "data")
+      assert {:error, _} = VFS.clear(fs)
+      refute File.exists?(Path.join(repo, "admin/note"))
+      assert File.regular?(Path.join(repo, "admin/HEAD"))
+      File.rm!(directory)
+      File.ln_s!("admin", directory)
+      assert {:error, _} = VFS.safe_configure(Git, path: repo)
+    end
+
+    test "keeps setup files independent", %{test_repo: repo} do
+      other = Path.join(@tmp_dir, "other")
+      File.mkdir!(other)
+      File.ln_s!(Path.expand(Path.join(repo, ".gitkeep")), Path.join(other, ".gitkeep"))
+      File.write!(Path.join(repo, ".gitkeep"), "keep")
+      assert {:error, _} = VFS.safe_configure(Git, path: other)
+      assert File.read!(Path.join(repo, ".gitkeep")) == "keep"
+    end
+
+    test "uses self-contained repository settings", %{test_repo: repo} do
+      File.write!(Path.join(repo, ".git/config"), "\n[include]\n\tpath = ../settings\n", [:append])
+
+      assert {:error, _} = VFS.safe_configure(Git, path: repo)
+    end
+
+    test "staging uses the repository index and configured author", %{fs: fs, test_repo: repo} do
+      index = Path.expand(Path.join(@tmp_dir, "other-index"))
+      settings = Path.expand(Path.join(@tmp_dir, "settings"))
+      File.write!(settings, "[core]\n\texcludesFile = #{settings}.ignore\n")
+      File.write!(settings <> ".ignore", "note\n")
+
+      env = %{
+        "GIT_CONFIG_GLOBAL" => settings,
+        "GIT_INDEX_FILE" => index,
+        "GIT_AUTHOR_NAME" => "Other"
+      }
+
+      original = Map.new(env, fn {key, _} -> {key, System.get_env(key)} end)
+      on_exit(fn -> System.put_env(original) end)
+      System.put_env(env)
+
+      assert :ok = VFS.write(fs, "note", "data")
+      assert :ok = VFS.commit(fs, "Save note")
+      refute File.exists?(index)
+      assert File.regular?(Path.join(repo, ".git/index"))
+      assert {:ok, [%{author_name: "Jido.VFS", message: "Save note"}]} = VFS.revisions(fs, "note")
+    end
+
+    test "restores one literal name at a time", %{fs: fs} do
+      for path <- ["[a].txt", "a.txt"], do: :ok = VFS.write(fs, path, "before")
+      :ok = VFS.commit(fs, "Before")
+      {:ok, [revision | _]} = VFS.revisions(fs)
+      for path <- ["[a].txt", "a.txt"], do: :ok = VFS.write(fs, path, "after")
+      assert :ok = VFS.rollback(fs, revision.sha, path: "[a].txt")
+      assert {:ok, "before"} = VFS.read(fs, "[a].txt")
+      assert {:ok, "after"} = VFS.read(fs, "a.txt")
+      assert {:error, %InvalidPath{}} = VFS.rollback(fs, revision.sha, path: "../note")
     end
   end
 

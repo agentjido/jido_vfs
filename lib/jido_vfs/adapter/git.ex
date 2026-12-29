@@ -5,6 +5,11 @@ defmodule Jido.VFS.Adapter.Git do
   This adapter provides filesystem operations backed by a Git repository,
   with automatic or manual commit modes for version control.
 
+  Use a dedicated, host-owned checkout with a local `.git` directory. Keep
+  other writers out of the checkout while it is in use. The adapter exposes
+  ordinary worktree files and directories, excluding links and repository
+  metadata. It does not use host Git settings, hooks or content filters.
+
   ## Direct usage
 
       filesystem = Jido.VFS.Adapter.Git.configure(
@@ -26,6 +31,7 @@ defmodule Jido.VFS.Adapter.Git do
 
   """
 
+  alias Jido.VFS.Adapter.Git.Worktree
   alias Jido.VFS.Adapter.Local
   alias Jido.VFS.Errors
   alias Jido.VFS.Revision
@@ -65,6 +71,24 @@ defmodule Jido.VFS.Adapter.Git do
     end
   end
 
+  defmodule WriteStream do
+    @moduledoc """
+    Collectable write stream that checks its path again when opened.
+    """
+
+    @enforce_keys [:root, :path, :stream]
+    defstruct [:root, :path, :stream]
+
+    @type t :: %__MODULE__{root: Path.t(), path: Path.t(), stream: Collectable.t()}
+
+    defimpl Collectable do
+      def into(%{root: root, path: path, stream: stream}) do
+        Jido.VFS.Adapter.Git.Worktree.validate!(root, [path])
+        Collectable.into(stream)
+      end
+    end
+  end
+
   @behaviour Jido.VFS.Adapter
   @behaviour Jido.VFS.Adapter.Versioning
 
@@ -77,7 +101,7 @@ defmodule Jido.VFS.Adapter.Git do
   @impl Jido.VFS.Adapter
   @spec configure(keyword()) :: {__MODULE__, Config.t()}
   def configure(opts) do
-    repo_path = Keyword.fetch!(opts, :path)
+    repo_path = opts |> Keyword.fetch!(:path) |> Path.expand()
     mode = Keyword.get(opts, :mode, :manual)
     branch = Keyword.get(opts, :branch)
     author = Keyword.get(opts, :author, [])
@@ -91,8 +115,12 @@ defmodule Jido.VFS.Adapter.Git do
       _ -> :ok
     end
 
-    # Initialize or validate repository
-    {repo_path, current_branch} = setup_repository(repo_path, branch, author_name, author_email)
+    File.mkdir_p!(repo_path)
+
+    current_branch =
+      Worktree.locked(repo_path, fn ->
+        setup_repository(repo_path, branch, author_name, author_email)
+      end)
 
     # Configure local adapter for actual file operations
     local_config = Local.configure(prefix: repo_path) |> elem(1)
@@ -111,16 +139,14 @@ defmodule Jido.VFS.Adapter.Git do
   end
 
   defp setup_repository(path, target_branch, author_name, author_email) do
-    path = Path.expand(path)
+    new? = File.lstat(Path.join(path, ".git")) == {:error, :enoent}
+    if new?, do: git!(path, ["init"])
+    Worktree.validate!(path, if(new?, do: [".gitkeep"], else: []))
+    check_settings!(path)
 
-    # Create directory if it doesn't exist
-    File.mkdir_p!(path)
-
-    # Initialize repo if not already a Git repo
-    unless File.exists?(Path.join(path, ".git")) do
-      git!(path, ["init"])
-      # Create initial commit to establish branch
-      File.write!(Path.join(path, ".gitkeep"), "")
+    if new? do
+      keep = Path.join(path, ".gitkeep")
+      unless File.exists?(keep), do: File.write!(keep, "", [:exclusive])
       git!(path, ["add", ".gitkeep"])
 
       git!(path, [
@@ -134,32 +160,19 @@ defmodule Jido.VFS.Adapter.Git do
       ])
     end
 
-    # Get current branch
     current_branch = get_current_branch(path)
 
-    # Handle branch selection
-    final_branch =
-      cond do
-        target_branch == nil ->
-          # Use current branch
-          current_branch
+    if target_branch in [nil, current_branch] do
+      current_branch
+    else
+      git!(path, ["check-ref-format", "--branch", target_branch])
 
-        target_branch == current_branch ->
-          # Already on target branch
-          current_branch
+      if branch_exists?(path, target_branch),
+        do: git!(path, ["checkout", target_branch, "--"]),
+        else: git!(path, ["checkout", "-b", target_branch])
 
-        branch_exists?(path, target_branch) ->
-          # Switch to existing branch
-          git!(path, ["checkout", target_branch])
-          target_branch
-
-        true ->
-          # Create and switch to new branch
-          git!(path, ["checkout", "-b", target_branch])
-          target_branch
-      end
-
-    {path, final_branch}
+      target_branch
+    end
   end
 
   defp get_current_branch(repo_path) do
@@ -190,17 +203,43 @@ defmodule Jido.VFS.Adapter.Git do
     end
   end
 
+  @git_options ~w(--no-pager --literal-pathspecs
+    -c core.hooksPath=/dev/null -c core.fsmonitor=false -c commit.gpgSign=false
+    -c core.attributesFile=/dev/null -c core.excludesFile=/dev/null
+    -c core.protectHFS=true -c core.protectNTFS=true -c submodule.recurse=false
+    -c maintenance.auto=false -c gc.auto=0 -c log.showSignature=false)
+
   defp git(repo_path, args) do
-    opts = [cd: repo_path, stderr_to_stdout: true]
+    unset = for {"GIT_" <> _ = key, _} <- System.get_env(), into: %{}, do: {key, nil}
 
-    opts =
-      if Application.get_env(:jido_vfs, :test_mode, false) do
-        Keyword.put(opts, :env, [{"GIT_TEMPLATE_DIR", ""}])
-      else
-        opts
-      end
+    env =
+      Map.merge(unset, %{
+        "GIT_DIR" => Path.join(repo_path, ".git"),
+        "GIT_WORK_TREE" => repo_path,
+        "GIT_CONFIG_NOSYSTEM" => "1",
+        "GIT_CONFIG_GLOBAL" => "/dev/null",
+        "GIT_ATTR_NOSYSTEM" => "1",
+        "GIT_TEMPLATE_DIR" => "",
+        "GIT_ALLOW_PROTOCOL" => "",
+        "GIT_NO_LAZY_FETCH" => "1",
+        "GIT_TERMINAL_PROMPT" => "0",
+        "HOME" => nil,
+        "XDG_CONFIG_HOME" => nil,
+        "LC_ALL" => "C"
+      })
 
-    System.cmd("git", args, opts)
+    System.cmd("git", @git_options ++ args, cd: repo_path, env: env, stderr_to_stdout: true)
+  end
+
+  defp check_settings!(root) do
+    keys = git!(root, ~w(config --file .git/config --no-includes --null --name-only --list))
+
+    if Enum.any?(String.split(keys, <<0>>), fn key ->
+         String.starts_with?(key, ["include.", "includeif.", "filter.", "diff."]) or
+           key in ["extensions.worktreeconfig", "core.worktree", "core.alternaterefscommand"]
+       end) do
+      raise ArgumentError, "Git adapter requires self-contained repository settings"
+    end
   end
 
   defp stage_and_commit(config, operation_info) do
@@ -241,73 +280,75 @@ defmodule Jido.VFS.Adapter.Git do
     end
   end
 
-  # Delegate all standard filesystem operations to Local adapter
-  # then handle Git operations
+  # Each operation checks its paths and runs under the worktree lock, so
+  # Local and Git only see ordinary worktree entries.
+  defp checked(config, paths, fun), do: Worktree.run(config.repo_path, paths, fun)
+
+  defp dir_paths(path) when path in ["", "."], do: []
+  defp dir_paths(path), do: [path]
 
   @impl Jido.VFS.Adapter
   def write(config, path, contents, opts) do
-    case Local.write(config.local_config, path, contents, opts) do
-      :ok ->
+    checked(config, [path], fn ->
+      with :ok <- Local.write(config.local_config, path, contents, opts) do
         maybe_auto_commit(config, %{operation: :write, path: path})
-
-      error ->
-        error
-    end
+      end
+    end)
   end
 
   @impl Jido.VFS.Adapter
   def read(config, path) do
-    Local.read(config.local_config, path)
+    checked(config, [path], fn -> Local.read(config.local_config, path) end)
   end
 
   @impl Jido.VFS.Adapter
   def read_stream(config, path, opts) do
-    Local.read_stream(config.local_config, path, opts)
+    checked(config, [path], fn ->
+      with {:ok, stream} <- Local.read_stream(config.local_config, path, opts) do
+        {:ok,
+         Stream.flat_map([stream], fn stream ->
+           Worktree.validate!(config.repo_path, [path])
+           stream
+         end)}
+      end
+    end)
   end
 
   @impl Jido.VFS.Adapter
   def write_stream(config, path, opts) do
-    case Local.write_stream(config.local_config, path, opts) do
-      {:ok, stream} ->
-        # Return the stream directly - auto-commit will need to be handled externally
-        {:ok, stream}
-
-      error ->
-        error
-    end
+    checked(config, [path], fn ->
+      with {:ok, stream} <- Local.write_stream(config.local_config, path, opts) do
+        # Auto-commit is left to the caller for streams.
+        {:ok, %WriteStream{root: config.repo_path, path: path, stream: stream}}
+      end
+    end)
   end
 
   @impl Jido.VFS.Adapter
   def delete(config, path) do
-    case Local.delete(config.local_config, path) do
-      :ok ->
+    checked(config, [path], fn ->
+      with :ok <- Local.delete(config.local_config, path) do
         maybe_auto_commit(config, %{operation: :delete, path: path})
-
-      error ->
-        error
-    end
+      end
+    end)
   end
 
   @impl Jido.VFS.Adapter
   def move(config, source, destination, opts) do
-    case Local.move(config.local_config, source, destination, opts) do
-      :ok ->
+    checked(config, [source, destination], fn ->
+      with :ok <- Local.move(config.local_config, source, destination, opts) do
         maybe_auto_commit(config, %{operation: :move, path: "#{source} -> #{destination}"})
-
-      error ->
-        error
-    end
+      end
+    end)
   end
 
   @impl Jido.VFS.Adapter
   def copy(config, source, destination, opts) do
-    case Local.copy(config.local_config, source, destination, opts) do
-      :ok ->
+    checked(config, [source, destination], fn ->
+      with :ok <- Local.copy(config.local_config, source, destination, opts) do
         maybe_auto_commit(config, %{operation: :copy, path: "#{source} -> #{destination}"})
-
-      error ->
-        error
-    end
+      end
+    end)
   end
 
   @impl Jido.VFS.Adapter
@@ -318,70 +359,70 @@ defmodule Jido.VFS.Adapter.Git do
 
   @impl Jido.VFS.Adapter
   def file_exists(config, path) do
-    Local.file_exists(config.local_config, path)
+    checked(config, [path], fn -> Local.file_exists(config.local_config, path) end)
   end
 
   @impl Jido.VFS.Adapter
   def list_contents(config, path) do
-    Local.list_contents(config.local_config, path)
+    checked(config, dir_paths(path), fn ->
+      with {:ok, entries} <- Local.list_contents(config.local_config, path) do
+        dir = Path.join(config.repo_path, path)
+
+        {:ok,
+         Enum.filter(entries, fn entry ->
+           not Worktree.reserved?(entry.name) and
+             match?(
+               {:ok, %{type: type}} when type in [:directory, :regular],
+               File.lstat(Path.join(dir, entry.name))
+             )
+         end)}
+      end
+    end)
   end
 
   @impl Jido.VFS.Adapter
   def create_directory(config, path, opts) do
-    case Local.create_directory(config.local_config, path, opts) do
-      :ok ->
-        # Git doesn't track empty directories, so create a .gitkeep file
-        gitkeep_path = Path.join(path, ".gitkeep")
+    # Git doesn't track empty directories, so create a .gitkeep file
+    gitkeep_path = Path.join(path, ".gitkeep")
 
-        case Local.write(config.local_config, gitkeep_path, "", []) do
-          :ok ->
-            maybe_auto_commit(config, %{operation: :create_directory, path: path})
-
-          error ->
-            error
-        end
-
-      error ->
-        error
-    end
+    checked(config, [path, gitkeep_path], fn ->
+      with :ok <- Local.create_directory(config.local_config, path, opts),
+           :ok <- Local.write(config.local_config, gitkeep_path, "", []) do
+        maybe_auto_commit(config, %{operation: :create_directory, path: path})
+      end
+    end)
   end
 
   @impl Jido.VFS.Adapter
   def delete_directory(config, path, opts) do
-    case Local.delete_directory(config.local_config, path, opts) do
-      :ok ->
+    checked(config, [path], fn ->
+      with :ok <- Local.delete_directory(config.local_config, path, opts) do
         maybe_auto_commit(config, %{operation: :delete_directory, path: path})
-
-      error ->
-        error
-    end
+      end
+    end)
   end
 
   @impl Jido.VFS.Adapter
   def clear(config) do
-    case clear_repository_contents(config.repo_path) do
-      :ok ->
+    checked(config, [], fn ->
+      with :ok <- clear_repository_contents(config.repo_path) do
         maybe_auto_commit(config, %{operation: :clear, path: "."})
-
-      error ->
-        error
-    end
+      end
+    end)
   end
 
   @impl Jido.VFS.Adapter
   def set_visibility(config, path, visibility) do
-    case Local.set_visibility(config.local_config, path, visibility) do
-      :ok ->
+    checked(config, [path], fn ->
+      with :ok <- Local.set_visibility(config.local_config, path, visibility) do
         maybe_auto_commit(config, %{operation: :set_visibility, path: path})
-
-      error ->
-        error
-    end
+      end
+    end)
   end
 
   @impl Jido.VFS.Adapter
   def visibility(config, path) do
-    Local.visibility(config.local_config, path)
+    checked(config, [path], fn -> Local.visibility(config.local_config, path) end)
   end
 
   @impl Jido.VFS.Adapter
@@ -390,7 +431,7 @@ defmodule Jido.VFS.Adapter.Git do
   defp clear_repository_contents(repo_path) do
     with {:ok, entries} <- File.ls(repo_path) do
       entries
-      |> Enum.reject(&(&1 == ".git"))
+      |> Enum.reject(&Worktree.reserved?/1)
       |> Enum.reduce_while(:ok, fn entry, :ok ->
         path = Path.join(repo_path, entry)
 
@@ -413,6 +454,10 @@ defmodule Jido.VFS.Adapter.Git do
   @impl Jido.VFS.Adapter.Versioning
   @spec commit(Config.t(), String.t() | nil, keyword()) :: :ok | {:error, term}
   def commit(config, message \\ nil, _opts \\ []) do
+    checked(config, [], fn -> do_commit(config, message) end)
+  end
+
+  defp do_commit(config, message) do
     try do
       # Stage all changes first
       git!(config.repo_path, ["add", "-A"])
@@ -494,9 +539,11 @@ defmodule Jido.VFS.Adapter.Git do
           {:ok, binary()} | {:error, term}
   def read_revision(config, path, sha, _opts \\ []) do
     try do
-      case git(config.repo_path, ["show", "#{sha}:#{path}"]) do
-        {output, 0} -> {:ok, output}
-        {error, _code} -> {:error, read_revision_error(path, error)}
+      with {:ok, commit} <- resolve_commit(config, sha, :read_revision) do
+        case git(config.repo_path, ["show", "#{commit}:#{path}"]) do
+          {output, 0} -> {:ok, output}
+          {error, _code} -> {:error, read_revision_error(path, error)}
+        end
       end
     rescue
       e -> {:error, adapter_error(:read_revision, e)}
@@ -506,32 +553,46 @@ defmodule Jido.VFS.Adapter.Git do
   @impl Jido.VFS.Adapter.Versioning
   @spec rollback(Config.t(), String.t(), keyword()) :: :ok | {:error, term}
   def rollback(config, sha, opts \\ []) do
-    try do
-      with :ok <- ensure_commit_exists(config, sha) do
-        if path = Keyword.get(opts, :path) do
-          case git(config.repo_path, ["checkout", sha, "--", path]) do
-            {_output, 0} -> :ok
-            {error, _code} -> {:error, rollback_path_error(path, error)}
-          end
-        else
-          case git(config.repo_path, ["reset", "--hard", sha]) do
-            {_output, 0} -> :ok
-            {error, _code} -> {:error, adapter_error(:rollback, %{revision: sha, reason: error})}
+    path = Keyword.get(opts, :path)
+
+    checked(config, List.wrap(path), fn ->
+      try do
+        with {:ok, commit} <- resolve_commit(config, sha, :rollback) do
+          if path do
+            case git(config.repo_path, ["checkout", commit, "--", path]) do
+              {_output, 0} -> :ok
+              {error, _code} -> {:error, rollback_path_error(path, error)}
+            end
+          else
+            case git(config.repo_path, ["reset", "--hard", commit]) do
+              {_output, 0} ->
+                :ok
+
+              {error, _code} ->
+                {:error, adapter_error(:rollback, %{revision: sha, reason: error})}
+            end
           end
         end
+      rescue
+        e -> {:error, adapter_error(:rollback, e)}
       end
-    rescue
-      e -> {:error, adapter_error(:rollback, e)}
-    end
+    end)
   end
 
-  defp ensure_commit_exists(config, sha) do
-    case git(config.repo_path, ["cat-file", "-e", "#{sha}^{commit}"]) do
-      {_output, 0} ->
-        :ok
+  # Resolve a revision to a commit ID so it is never read as an option.
+  defp resolve_commit(config, sha, operation) do
+    case git(config.repo_path, [
+           "rev-parse",
+           "--verify",
+           "--quiet",
+           "--end-of-options",
+           "#{sha}^{commit}"
+         ]) do
+      {output, 0} ->
+        {:ok, String.trim(output)}
 
       {error, _code} ->
-        {:error, adapter_error(:rollback, %{revision: sha, reason: error})}
+        {:error, adapter_error(operation, %{revision: sha, reason: error})}
     end
   end
 
