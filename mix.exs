@@ -87,7 +87,7 @@ defmodule Jido.VFS.MixProject do
       {:minio_server, "~> 0.4.0", only: [:dev, :test]},
       {:mix_test_watch, "~> 1.0", only: [:dev, :test], runtime: false},
       {:stream_data, "~> 1.0", only: [:dev, :test]},
-      {:plumbline, "1.0.0-rc.1", only: plumbline_envs(), runtime: false},
+      {:plumbline, "1.0.0-rc.3", only: plumbline_envs(), runtime: false},
 
       # Code generation
       {:igniter, "~> 0.7", optional: true}
